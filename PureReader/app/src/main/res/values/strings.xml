@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">南城阅读</string>
+
+    <!-- 导航与通用 -->
+    <string name="nav_shelf">书架</string>
+    <string name="nav_sources">书源</string>
+    <string name="nav_search">搜书</string>
+    <string name="action_back">返回</string>
+    <string name="action_import">导入本地</string>
+    <string name="action_retry">重试</string>
+
+    <!-- 书架 -->
+    <string name="shelf_empty_title">书架还是空的</string>
+    <string name="shelf_empty_desc">搜索在线小说加入书架，或导入本地 txt / epub 文件</string>
+    <string name="shelf_sort_recent">最近添加</string>
+    <string name="shelf_sort_title">书名</string>
+    <string name="shelf_sort_progress">阅读进度</string>
+
+    <!-- 阅读器 -->
+    <string name="reader_catalog">目录</string>
+    <string name="reader_settings">阅读设置</string>
+    <string name="reader_prev_chapter">上一章</string>
+    <string name="reader_next_chapter">下一章</string>
+    <string name="reader_mode_paged">左右翻页</string>
+    <string name="reader_mode_scroll">上下滚动</string>
+    <string name="reader_theme">阅读主题</string>
+    <string name="reader_font_size">字号</string>
+    <string name="reader_line_spacing">行距</string>
+    <string name="reader_para_spacing">段距</string>
+    <string name="reader_brightness">亮度</string>
+    <string name="reader_tip">左右区域点击或左右滑动翻页\n点屏幕中间呼出菜单</string>
+</resources>
