@@ -110,3 +110,11 @@ reader/
 ## 未纳入版本控制的内容
 
 以下内容由 `.gitignore` 忽略，仅保留在本地：`keystore/`（签名密钥）、`local.properties`（SDK 路径与签名口令）、`release/`、`docs/`、`archive_unused/`、`_backup_*/`、`.workbuddy/`、`build/`、`.gradle/`。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+## 免责声明
+
+本项目仅供技术学习与个人阅读使用。阅读器所聚合的第三方书源及其内容版权归原作者 / 发布平台所有，本项目不存储、不分发任何书籍内容。请勿将本项目用于商业用途或传播侵权内容，由此产生的一切后果由使用者自行承担。
