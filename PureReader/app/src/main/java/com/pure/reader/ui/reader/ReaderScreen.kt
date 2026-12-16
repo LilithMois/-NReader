@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -75,6 +76,7 @@ import com.pure.reader.viewmodel.ReaderViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -121,16 +123,31 @@ fun ReaderScreen(
     val chapterIndex by vm.chapterIndex.collectAsStateWithLifecycle()
     val pendingJump by vm.pendingJump.collectAsStateWithLifecycle()
     val cachedChapters by vm.cachedChapters.collectAsStateWithLifecycle()
+    // 瀑布流状态（仅 streamMode 下使用）
+    val stream by vm.stream.collectAsStateWithLifecycle()
+    val streamTarget by vm.streamTarget.collectAsStateWithLifecycle()
+    val streamMode = settings.streamMode
 
     var menuVisible by remember { mutableStateOf(false) }
     var showChapterList by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var areaSize by remember { mutableStateOf(IntSize.Zero) }
-    var showTip by remember { mutableStateOf(true) }
+    var showTip by remember { mutableStateOf(!settings.tipShown) }
     var lastPageCount by remember { mutableIntStateOf(0) }
+    /**
+     * 无缝跨章：只有跳页/恢复进度应用完成后才“上膛”，避免刚切到新章的瞬间
+     * 因停在边界（滚动章首/章尾、翻页哨兵页）被误判成又一次跨章，来回抖动。
+     */
+    var boundaryArmed by remember { mutableStateOf(false) }
+    /** 滚动模式：本次章节内滚到过的最大段落下标，用来区分“章首”与“刚进章”。 */
+    var maxScrollIndex by remember { mutableIntStateOf(0) }
+    /** 滚动模式：跨章落位时的段落下标。只有用户真的从落位处继续滚，才允许再次跨章，防止章末章首来回跳。 */
+    var armedScrollIndex by remember { mutableIntStateOf(-1) }
 
     val currentBook by rememberUpdatedState(book)
     val currentScrollMode by rememberUpdatedState(settings.scrollMode)
+    val currentStreamMode by rememberUpdatedState(streamMode)
+    val currentSettings by rememberUpdatedState(settings)
 
     // 同步"显示 epub 内文图"开关到 ViewModel（切换时即时重发布，无需重新解析文件）
     LaunchedEffect(settings.showEpubImages) {
@@ -160,42 +177,66 @@ fun ReaderScreen(
     }
 
     val currentPages by rememberUpdatedState(pages)
-    val pagerState = rememberPagerState(pageCount = { pages.size })
+    // 翻页模式首尾各加一个“哨兵页”：滑到即自动续读上一章/下一章，不再需要点按钮。
+    // 真实页的索引区间为 1..pages.size，0 与 pages.size+1 为哨兵。
+    val pagerState = rememberPagerState(pageCount = { if (pages.isEmpty()) 0 else pages.size + 2 })
     val listState = rememberLazyListState()
 
-    // 应用跳页意图（换章/恢复进度/调字号保持位置）
-    LaunchedEffect(pages) {
-        if (currentScrollMode) return@LaunchedEffect
-        if (pages.isEmpty()) { lastPageCount = 0; return@LaunchedEffect }
-        val target = when {
-            pendingJump == -1 -> pages.size - 1
-            pendingJump >= 0 -> pendingJump.coerceAtMost(pages.size - 1)
-            lastPageCount > 0 && pagerState.currentPage < lastPageCount ->
-                pagerState.currentPage * pages.size / lastPageCount
-            else -> 0
-        }
-        pagerState.scrollToPage(target)
-        vm.markJumpApplied()
-        lastPageCount = pages.size
+    /** 跨章切换（无缝入口）：带合法性校验与“上膛”机制，防止边界处来回抖动 */
+    fun switchChapter(target: Int, toLastPage: Boolean) {
+        if (!boundaryArmed) return
+        val count = catalog?.size ?: 0
+        if (target < 0 || target >= count) return
+        boundaryArmed = false
+        armedScrollIndex = -1
+        maxScrollIndex = 0
+        vm.jumpChapter(target, toLastPage)
     }
 
-    // 翻页模式自动保存进度
+    /** 菜单/目录主动跳章：瀑布流重建连续流，其余模式沿用单章跳转 */
+    fun jumpToChapter(target: Int) {
+        boundaryArmed = false
+        maxScrollIndex = 0
+        if (streamMode) vm.initStream(target, 0) else vm.jumpChapter(target)
+    }
+
+    // 应用跳页意图（换章/恢复进度/调字号保持位置）
+    LaunchedEffect(pages, settings.scrollMode, streamMode) {
+        if (streamMode || currentScrollMode) return@LaunchedEffect
+        if (pages.isEmpty()) { lastPageCount = 0; return@LaunchedEffect }
+        val prevReal = (pagerState.currentPage - 1).coerceAtLeast(0)
+        val target = when {
+            pendingJump == -1 -> pages.size
+            pendingJump >= 0 -> pendingJump.coerceAtMost(pages.size - 1) + 1
+            lastPageCount > 0 && prevReal < lastPageCount ->
+                prevReal * pages.size / lastPageCount + 1
+            else -> currentBook.pageInChapter.coerceAtMost(pages.size - 1) + 1
+        }
+        pagerState.scrollToPage(target.coerceIn(1, pages.size))
+        vm.markJumpApplied()
+        lastPageCount = pages.size
+        // 等分页/滚动状态稳定，再允许边界检测，避免刚换章就被当成又一次滑动跨章
+        delay(150)
+        boundaryArmed = true
+    }
+
+    // 翻页模式自动保存进度（真实页 = 哨兵偏移后的 1..pages.size）
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.currentPage }.drop(1).collect { p ->
-            if (!currentScrollMode) vm.saveProgress(p)
+            if (!currentScrollMode && !currentStreamMode && p in 1..currentPages.size) vm.saveProgress(p - 1)
         }
     }
 
     // 滚动模式自动保存进度
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex }.drop(1).collect { p ->
-            if (currentScrollMode) vm.saveProgress(p)
+            if (currentScrollMode && !currentStreamMode) vm.saveProgress(p)
         }
     }
 
     // 滚动模式：应用跳页意图/恢复进度
-    LaunchedEffect(settings.scrollMode, paragraphs) {
-        if (!settings.scrollMode || paragraphs.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(settings.scrollMode, paragraphs, streamMode) {
+        if (streamMode || !settings.scrollMode || paragraphs.isEmpty()) return@LaunchedEffect
         val target = when {
             pendingJump == -1 -> paragraphs.lastIndex
             pendingJump >= 0 -> pendingJump
@@ -203,6 +244,76 @@ fun ReaderScreen(
         }
         listState.scrollToItem(target.coerceIn(0, paragraphs.lastIndex))
         vm.markJumpApplied()
+        maxScrollIndex = 0
+        delay(150)
+        armedScrollIndex = listState.firstVisibleItemIndex
+        boundaryArmed = true
+    }
+
+    // 翻页模式：滑到首尾哨兵页自动跨章（左右滑动即续读，无需点按钮）
+    LaunchedEffect(settings.scrollMode, chapterIndex, pages, streamMode) {
+        if (streamMode || currentScrollMode || pages.isEmpty()) return@LaunchedEffect
+        snapshotFlow { pagerState.currentPage to pagerState.isScrollInProgress }
+            .collect { (page, scrolling) ->
+                // 同滚动模式：把“是否仍在滚动”一起采样，滑到哨兵页后松手会重新发射一次，
+                // 否则唯一一次到达哨兵的事件被丢弃，就一直卡在“下一章”提示页不动。
+                if (!boundaryArmed || scrolling) return@collect
+                when (page) {
+                    0 -> switchChapter(chapterIndex - 1, toLastPage = true)
+                    pages.size + 1 -> switchChapter(chapterIndex + 1, toLastPage = false)
+                }
+            }
+    }
+
+    // ============ 瀑布流（无限滚动）副作用 ============
+
+    // 进入瀑布流模式：以当前书的章节/段落为锚点建立连续正文流。
+    // key 含 streamMode，故从其他模式切到瀑布流时会重新建流；catalog 由 initStream 内部等待。
+    LaunchedEffect(streamMode, book.id) {
+        if (!streamMode) return@LaunchedEffect
+        // 目录可能还没加载完，等它就绪（从 null 变为非空）再建流
+        snapshotFlow { catalog }.first { it != null }
+        vm.initStream(currentBook.chapterIndex, currentBook.pageInChapter)
+    }
+
+    // 恢复进度：流就绪后滚动到目标块，随后解除标记，避免重复定位打断用户
+    LaunchedEffect(streamTarget) {
+        if (!streamMode || streamTarget == Int.MIN_VALUE || stream.isEmpty()) return@LaunchedEffect
+        listState.scrollToItem(streamTarget.coerceIn(0, stream.lastIndex))
+        vm.markStreamTargetApplied()
+    }
+
+    // 向上 prepend 新章后，把滚动位置补偿回去，视觉上保持原地不动
+    LaunchedEffect(streamMode) {
+        if (!streamMode) return@LaunchedEffect
+        vm.prependedCount.collect { added ->
+            val first = listState.firstVisibleItemIndex
+            val offset = listState.firstVisibleItemScrollOffset
+            listState.scrollToItem(first + added, offset)
+        }
+    }
+
+    // 瀑布流进度保存：以当前可见的第一个块为准
+    LaunchedEffect(streamMode) {
+        if (!streamMode) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }.drop(1).collect { idx ->
+            if (idx >= 0) vm.saveStreamProgress(idx)
+        }
+    }
+
+    // 瀑布流边界加载：接近底部追加下一章，接近顶部 prepend 上一章（留 4 块预加载距离）
+    LaunchedEffect(streamMode, stream.size) {
+        if (!streamMode || stream.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            (info.visibleItemsInfo.firstOrNull()?.index ?: -1) to (info.visibleItemsInfo.lastOrNull()?.index ?: -1)
+        }.collect { (first, last) ->
+            if (last < 0) return@collect
+            val total = stream.size
+            // ViewModel 内部以流覆盖的章节区间判边界，越界调用会安全 no-op
+            if (last >= total - 4) vm.appendNext()
+            if (first >= 0 && first <= 3) vm.prependPrev()
+        }
     }
 
     BackHandler {
@@ -212,10 +323,17 @@ fun ReaderScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            val page = if (currentScrollMode)
-                listState.firstVisibleItemIndex.coerceAtLeast(0)
-            else pagerState.currentPage.coerceAtLeast(0)
-            vm.saveProgress(page)
+            if (currentStreamMode) {
+                // 瀑布流：退出时无条件刷新“最近阅读”，不依赖是否滚动过
+                vm.markReadOnExit()
+            } else {
+                val page = if (currentScrollMode)
+                    listState.firstVisibleItemIndex.coerceAtLeast(0)
+                else (pagerState.currentPage - 1).coerceAtLeast(0)
+                vm.saveProgress(page)
+                // 点进去即使没翻页，退出也排到书架首位
+                vm.markReadOnExit()
+            }
         }
     }
 
@@ -230,7 +348,13 @@ fun ReaderScreen(
         }
     }
 
-    LaunchedEffect(Unit) { delay(3500); showTip = false }
+    LaunchedEffect(Unit) {
+        if (!showTip) return@LaunchedEffect
+        delay(3500)
+        showTip = false
+        // 新手提示只弹一次：写回设置，之后进入阅读器不再打扰
+        onSettingsChange(currentSettings.copy(tipShown = true))
+    }
 
     // 重新载入等一次性提示
     val ctx = LocalContext.current
@@ -253,7 +377,18 @@ fun ReaderScreen(
                 .navigationBarsPadding()
                 .onSizeChanged { areaSize = it }
         ) {
-            if (settings.scrollMode) {
+            if (streamMode) {
+                StreamContent(
+                    rc, settings, book, catalog, stream,
+                    listState, onTap = { pos ->
+                        when {
+                            pos.y < areaSize.height / 3f -> scrollByScreen(-1)
+                            pos.y > areaSize.height * 2 / 3f -> scrollByScreen(1)
+                            else -> menuVisible = !menuVisible
+                        }
+                    }
+                )
+            } else if (settings.scrollMode) {
                 ScrollContent(
                     rc, settings, book, catalog, paragraphs, chapterIndex,
                     listState, onTap = { pos ->
@@ -263,7 +398,16 @@ fun ReaderScreen(
                             else -> menuVisible = !menuVisible
                         }
                     },
-                    onNextChapter = { vm.jumpChapter(chapterIndex + 1) }
+                    onPrevChapter = {
+                        boundaryArmed = false
+                        maxScrollIndex = 0
+                        vm.jumpChapter(chapterIndex - 1, toLastPage = true)
+                    },
+                    onNextChapter = {
+                        boundaryArmed = false
+                        maxScrollIndex = 0
+                        vm.jumpChapter(chapterIndex + 1, toLastPage = false)
+                    }
                 )
             } else if (pages.isNotEmpty()) {
                 PagerContent(
@@ -271,16 +415,17 @@ fun ReaderScreen(
                     onTap = { pos ->
                         val w = areaSize.width
                         val total = currentPages.size
+                        val cur = pagerState.currentPage
                         when {
                             pos.x < w / 3f -> {
-                                if (pagerState.currentPage > 0)
-                                    scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
-                                else vm.jumpChapter(chapterIndex - 1, toLastPage = true)
+                                if (cur > 1)
+                                    scope.launch { pagerState.animateScrollToPage(cur - 1) }
+                                else switchChapter(chapterIndex - 1, toLastPage = true)
                             }
                             pos.x > w * 2 / 3f -> {
-                                if (pagerState.currentPage < total - 1)
-                                    scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
-                                else vm.jumpChapter(chapterIndex + 1)
+                                if (cur < total)
+                                    scope.launch { pagerState.animateScrollToPage(cur + 1) }
+                                else switchChapter(chapterIndex + 1, toLastPage = false)
                             }
                             else -> menuVisible = !menuVisible
                         }
@@ -294,13 +439,14 @@ fun ReaderScreen(
             loadError?.let { err ->
                 ErrorState(rc, err, onRetry = { vm.retry() })
             }
-            if (showTip && !menuVisible && (pages.isNotEmpty() || (settings.scrollMode && paragraphs.isNotEmpty()))) {
-                TipBubble(rc, Modifier.align(Alignment.Center))
+            if (showTip && !menuVisible && (pages.isNotEmpty() || stream.isNotEmpty() || (settings.scrollMode && paragraphs.isNotEmpty()))) {
+                TipBubble(rc, streamMode, settings.scrollMode, Modifier.align(Alignment.Center))
             }
-            if (!menuVisible && !settings.scrollMode && pages.isNotEmpty()) {
-                BottomInfo(rc, book.title, "${pagerState.currentPage + 1} / ${pages.size}")
+            if (!menuVisible && !settings.scrollMode && !streamMode && pages.isNotEmpty()) {
+                val realPage = (pagerState.currentPage - 1).coerceIn(0, pages.size - 1)
+                BottomInfo(rc, book.title, "${realPage + 1} / ${pages.size}")
             }
-            if (!menuVisible && !settings.scrollMode) {
+            if (!menuVisible && !settings.scrollMode && !streamMode) {
                 val chTitle = catalog?.getOrNull(chapterIndex)?.title ?: ""
                 if (chTitle.isNotBlank()) TopChapterTitle(rc, chTitle, Modifier.align(Alignment.TopCenter))
             }
@@ -313,13 +459,14 @@ fun ReaderScreen(
                 chapterIndex = chapterIndex,
                 chapterCount = catalog?.size ?: 0,
                 pageCount = pages.size,
-                currentPage = pagerState.currentPage,
+                currentPage = (pagerState.currentPage - 1).coerceAtLeast(0),
                 scrollMode = settings.scrollMode,
+                streamMode = streamMode,
                 onDismiss = { menuVisible = false },
                 onBack = onBack,
                 onShowChapters = { showChapterList = true },
                 onShowSettings = { showSettings = true },
-                onJumpChapter = { vm.jumpChapter(it) }
+                onJumpChapter = { jumpToChapter(it) }
             )
         }
     }
@@ -329,7 +476,12 @@ fun ReaderScreen(
             rc, catalog ?: emptyList(), chapterIndex,
             cachedIndexes = cachedChapters,
             onDismiss = { showChapterList = false },
-            onSelect = { showChapterList = false; vm.jumpChapter(it) },
+            onSelect = {
+                showChapterList = false
+                boundaryArmed = false
+                maxScrollIndex = 0
+                if (streamMode) vm.initStream(it, 0) else vm.jumpChapter(it)
+            },
             onReload = { vm.reloadChapter(it) }
         )
     }
@@ -351,12 +503,26 @@ private fun ScrollContent(
     chapterIndex: Int,
     listState: androidx.compose.foundation.lazy.LazyListState,
     onTap: (androidx.compose.ui.geometry.Offset) -> Unit,
+    onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit
 ) {
     val density = LocalDensity.current
     val paraGapDp = with(density) { (settings.fontSizeSp * settings.paraSpacing).sp.toDp() }
     Column(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        // 顶部：左侧“上一章”按钮（非第一章时显示）+ 居中章节标题
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (chapterIndex > 0) {
+                Box(
+                    Modifier.clip(RoundedCornerShape(16.dp))
+                        .border(1.dp, rc.text.copy(alpha = 0.3f), RoundedCornerShape(16.dp))
+                        .clickable { onPrevChapter() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("上一章", color = rc.text, fontSize = 12.sp)
+                }
+            } else {
+                Box(Modifier.width(52.dp))
+            }
             Text(
                 catalog?.getOrNull(chapterIndex)?.title ?: "",
                 color = rc.text.copy(alpha = 0.85f),
@@ -365,8 +531,9 @@ private fun ScrollContent(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(0.86f).padding(horizontal = 8.dp, vertical = 6.dp)
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 6.dp)
             )
+            Box(Modifier.width(52.dp))
         }
         Box(
             Modifier.fillMaxWidth().weight(1f)
@@ -405,6 +572,7 @@ private fun ScrollContent(
                         }
                     }
                 }
+                // 章末“下一章”按钮：滚动模式下点按钮切章（非自动续读）
                 if ((catalog?.size ?: 0) > chapterIndex + 1) {
                     item {
                         Box(
@@ -418,6 +586,80 @@ private fun ScrollContent(
                                     .padding(horizontal = 30.dp, vertical = 10.dp)
                             ) {
                                 Text("下一章", color = rc.text, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ScrollBottomBar(rc, book.title, listState)
+    }
+}
+
+/**
+ * 瀑布流内容：单个 LazyColumn 连续渲染多章正文，章节之间不切换页面。
+ * 每章首块前插入章节标题；向下接近末尾时 ViewModel 追加下一章，向上接近顶部时 prepend 上一章。
+ */
+@Composable
+private fun StreamContent(
+    rc: ReaderColors,
+    settings: ReaderSettings,
+    book: Book,
+    catalog: List<com.pure.reader.data.Chapter>?,
+    stream: List<ReaderViewModel.StreamItem>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    onTap: (androidx.compose.ui.geometry.Offset) -> Unit
+) {
+    val density = LocalDensity.current
+    val paraGapDp = with(density) { (settings.fontSizeSp * settings.paraSpacing).sp.toDp() }
+    Column(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.fillMaxWidth().weight(1f)
+                .pointerInput(book.id, settings.streamMode) { detectTapGestures(onTap = onTap) }
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 16.dp, bottom = 24.dp),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(paraGapDp)
+            ) {
+                itemsIndexed(stream, key = { i, item -> "${item.chapterIndex}-${item.blockInChapter}" }) { i, item ->
+                    // 每章首块前插入章节标题，视觉上区分章节但内容连续不断开
+                    if (item.blockInChapter == 0) {
+                        Text(
+                            catalog?.getOrNull(item.chapterIndex)?.title ?: "第 ${item.chapterIndex + 1} 章",
+                            color = rc.text.copy(alpha = 0.8f),
+                            fontSize = 15.sp,
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp)
+                        )
+                    }
+                    when (val block = item.block) {
+                        is ReaderBlock.Text -> Text(
+                            "\u3000\u3000" + block.text,
+                            color = rc.text,
+                            fontSize = settings.fontSizeSp.sp,
+                            lineHeight = (settings.fontSizeSp * settings.lineSpacing).sp
+                        )
+                        is ReaderBlock.Image -> {
+                            val bitmap = remember(block.path) {
+                                try {
+                                    decodeEpubImage(block.path, 1600)?.asImageBitmap()
+                                } catch (e: Exception) {
+                                    null
+                                }
+                            }
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = "插图",
+                                    contentScale = ContentScale.FillWidth,
+                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                )
                             }
                         }
                     }
@@ -468,7 +710,17 @@ private fun PagerContent(
         beyondViewportPageCount = 1
     ) { idx ->
         Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = onTap) }) {
-            PageCanvas(currentPages.getOrNull(idx) ?: pages[idx], settings.fontSizeSp, settings.lineSpacing, rc.text)
+            when (idx) {
+                // 首尾哨兵页保持空白过渡：滑到这里即自动续读上一章/下一章，不再显示“下一章”提示文字
+                0, pages.size + 1 -> Box(Modifier.fillMaxSize().background(rc.bg))
+                else -> {
+                    val real = idx - 1
+                    PageCanvas(
+                        currentPages.getOrNull(real) ?: pages[real],
+                        settings.fontSizeSp, settings.lineSpacing, rc.text
+                    )
+                }
+            }
         }
     }
 }
@@ -493,9 +745,14 @@ private fun BoxScope.ErrorState(rc: ReaderColors, err: String, onRetry: () -> Un
 }
 
 @Composable
-private fun TipBubble(rc: ReaderColors, modifier: Modifier) {
+private fun TipBubble(rc: ReaderColors, streamMode: Boolean, scrollMode: Boolean, modifier: Modifier) {
+    val tip = when {
+        streamMode -> "无限滚动阅读，上下滑动无限续读\n点屏幕中间呼出菜单"
+        scrollMode -> "上下滚动阅读，滑到章末点“下一章”切章\n点屏幕中间呼出菜单"
+        else -> "左右滑动翻页，滑到末页自动续读下一章\n点屏幕中间呼出菜单"
+    }
     Text(
-        "左右区域点击或左右滑动翻页\n点屏幕中间呼出菜单",
+        tip,
         color = rc.subText,
         fontSize = 13.sp,
         lineHeight = 20.sp,

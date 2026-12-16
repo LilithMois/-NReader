@@ -53,6 +53,8 @@ data class Book(
     val pageInChapter: Int = 0,
     val chapterCount: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
+    /** 最近一次阅读时间（毫秒）。0 表示从未打开阅读；书架“最近阅读”排序据此，未读书按 addedAt 兜底。 */
+    val lastReadAt: Long = 0L,
     /**
      * 在线书封面图地址：仅内存态用于“加入书架时下载封面”，不持久化（Room 无此列）。
      * 保存后封面已落到 data/epub_cover/{id.hashCode()}.jpg，UI 直接读文件。
@@ -101,7 +103,14 @@ data class ReaderSettings(
     val brightness: Float = -1f,  // 阅读亮度 0.05~1，-1 跟随系统
     // 是否显示 epub 正文内嵌图片。默认关闭：实测内嵌图多为营销腰封/二维码引流，
     // 与"过滤广告"定位冲突；用户可在阅读设置中按需开启。老版本 JSON 无此字段，Gson 反序列化为 false。
-    val showEpubImages: Boolean = false
+    val showEpubImages: Boolean = false,
+    /** 新手操作提示是否已展示过。老版本 JSON 无此字段，Gson 反序列化为 false，升级后首次进入提示一次。 */
+    val tipShown: Boolean = false,
+    /**
+     * 阅读模式之三：瀑布流无限滚动。true 时上下方向连续拼接正文（向下接下一章、向上接上一章），
+     * 覆盖 scrollMode 的取值。老版本 JSON 无此字段，Gson 反序列化为 false，保持原有两种模式行为不变。
+     */
+    val streamMode: Boolean = false
 )
 
 data class AnalyzeResult(

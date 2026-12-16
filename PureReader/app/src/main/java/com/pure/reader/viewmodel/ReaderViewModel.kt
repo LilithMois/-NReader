@@ -17,6 +17,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+
+/** 瀑布流中的一章：下标、标题、已按当前图片开关过滤后的正文块 */
+data class StreamChapter(
+    val index: Int,
+    val title: String,
+    val blocks: List<ReaderBlock>
+)
 
 /**
  * 阅读器状态与业务逻辑：目录、正文、章节缓存、预取、跳章、进度。
@@ -63,6 +71,16 @@ class ReaderViewModel(
         showEpubImages = show
         val idx = _chapterIndex.value
         chapterCache[idx]?.let { _paragraphs.value = visibleBlocks(it) }
+        // 瀑布流：按章节号重建可见块（图片开关变化只影响过滤，无需重新抓取）
+        val range = streamRange
+        if (range != null) {
+            val rebuilt = ArrayList<StreamItem>()
+            for (i in range) {
+                val all = chapterCache[i] ?: continue
+                visibleBlocks(all).forEachIndexed { bi, b -> rebuilt.add(StreamItem(i, bi, b)) }
+            }
+            if (rebuilt.isNotEmpty()) _stream.value = rebuilt
+        }
     }
 
     private val _catalog = MutableStateFlow<List<Chapter>?>(null)
@@ -80,6 +98,30 @@ class ReaderViewModel(
     private val _chapterIndex = MutableStateFlow(0)
     val chapterIndex: StateFlow<Int> = _chapterIndex.asStateFlow()
 
+    // ===== 瀑布流（上下滚动模式）=====
+    /**
+     * 连续正文流：按章节顺序拼接的一个窗口。UI 用单个 LazyColumn 渲染，
+     * 向下滚到接近末尾时 append 下一章，向上滚到接近顶部时 prepend 上一章，全程不“切章”。
+     * 列表元素为 (章节下标, 该章正文块)。章节标题由 UI 在每章首个块前插入。
+     */
+    data class StreamItem(val chapterIndex: Int, val blockInChapter: Int, val block: ReaderBlock)
+
+    private val _stream = MutableStateFlow<List<StreamItem>>(emptyList())
+    val stream: StateFlow<List<StreamItem>> = _stream.asStateFlow()
+
+    /** 瀑布流就绪后 UI 应滚动到的全局块下标（恢复进度用）；APPLIED 表示已应用或无需滚动 */
+    private val _streamTarget = MutableStateFlow(APPLIED)
+    val streamTarget: StateFlow<Int> = _streamTarget.asStateFlow()
+
+    /** 在流顶部 prepend 了一章后，头部新增的元素数；UI 据此把滚动位置补偿回去，避免视觉跳动 */
+    private val _prependedCount = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val prependedCount: SharedFlow<Int> = _prependedCount.asSharedFlow()
+
+    /** 当前流已覆盖的章节区间；null 表示尚未建立 */
+    private var streamRange: IntRange? = null
+    private var streamJob: Job? = null
+    private val streamLock = kotlinx.coroutines.sync.Mutex()
+
     /** 跳页意图：-1 本章最后一页；>=0 指定页；APPLIED 已应用 */
     private val _pendingJump = MutableStateFlow(APPLIED)
     val pendingJump: StateFlow<Int> = _pendingJump.asStateFlow()
@@ -95,9 +137,14 @@ class ReaderViewModel(
     fun initialize(b: Book, showImages: Boolean = false) {
         showEpubImages = showImages
         if (book?.id == b.id) return
+        // 打开时不要立即写 lastReadAt：书架默认按“最近阅读”排序，若在点击瞬间就更新时间，
+        // 用户在书架上的第二次点击会落到被重排后的另一本书上。真正翻页/滚动时才记时间。
         book = b
         chapterCache.clear()
         _cachedChapters.value = emptySet()
+        _stream.value = emptyList()
+        streamRange = null
+        streamJob?.cancel()
         _chapterIndex.value = b.chapterIndex.coerceAtLeast(0)
         _pendingJump.value = if (b.pageInChapter > 0) b.pageInChapter else APPLIED
         // 先把本机已缓存章节读出来，目录一打开就能看到标记（不等当前章加载完）
@@ -212,6 +259,47 @@ class ReaderViewModel(
     private fun textToBlocks(text: String): List<ReaderBlock> =
         text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.map { ReaderBlock.Text(it) }
 
+    /**
+     * 加载指定章节的原始 blocks（内存 → 磁盘 → 网络/本地），不发布到 UI，供瀑布流拼接复用。
+     * 与 loadChapter 共用同一套 chapterCache / 磁盘缓存，翻章与瀑布流之间零重复抓取。
+     */
+    private suspend fun fetchBlocks(index: Int): List<ReaderBlock>? {
+        val b = book ?: return null
+        val chs = _catalog.value ?: return null
+        if (index !in chs.indices) return null
+        // 1) 内存
+        chapterCache[index]?.let { return it }
+        // 2) 磁盘
+        if (!b.isLocal) {
+            val disk = bookRepo.cachedChapterText(b.id, index)
+            if (disk != null) {
+                val blocks = textToBlocks(disk)
+                chapterCache[index] = blocks
+                markCached(index)
+                return blocks
+            }
+        }
+        // 3) 网络 / 本地文件
+        val blocks = try {
+            if (b.isLocal) {
+                val isEpub = b.localPath?.endsWith(".epub", true) == true
+                val entry = if (isEpub) chs[index].url else ""
+                val entryAfter = if (isEpub) chs.getOrNull(index + 1)?.url else null
+                bookRepo.readLocalChapterBlocks(b, index, entry, entryAfter)
+            } else {
+                val s = source ?: return null
+                val text = sourceRepo.getChapterContent(s, chs[index].url)
+                bookRepo.saveCachedChapterText(b.id, index, text)
+                markCached(index)
+                textToBlocks(text)
+            }
+        } catch (e: Exception) {
+            null
+        }
+        if (blocks != null) chapterCache[index] = blocks
+        return blocks
+    }
+
     private fun markCached(index: Int) {
         if (index in _cachedChapters.value) return
         _cachedChapters.value = _cachedChapters.value + index
@@ -286,7 +374,15 @@ class ReaderViewModel(
         if (index !in chs.indices) return
         _pendingJump.value = if (toLastPage) -1 else 0
         _chapterIndex.value = index
-        book?.let { onProgress?.invoke(it.copy(chapterIndex = index, pageInChapter = 0)) }
+        book?.let {
+            val updated = it.copy(
+                chapterIndex = index,
+                pageInChapter = 0,
+                lastReadAt = System.currentTimeMillis()
+            )
+            book = updated
+            onProgress?.invoke(updated)
+        }
         loadChapter(index)
     }
 
@@ -300,7 +396,127 @@ class ReaderViewModel(
     /** 记录翻页进度 */
     fun saveProgress(pageInChapter: Int) {
         val b = book ?: return
-        onProgress?.invoke(b.copy(chapterIndex = _chapterIndex.value, pageInChapter = pageInChapter))
+        // 位置没变就不写：刚进入阅读器恢复进度、退出时保存都会走到这里。若照写 lastReadAt，
+        // 书架会在“只打开、没读”的情况下也重排，正是点击误触的根源。
+        if (b.chapterIndex == _chapterIndex.value && b.pageInChapter == pageInChapter) return
+        val updated = b.copy(
+            chapterIndex = _chapterIndex.value,
+            pageInChapter = pageInChapter,
+            lastReadAt = System.currentTimeMillis()
+        )
+        book = updated
+        onProgress?.invoke(updated)
+    }
+
+    // ==================== 瀑布流（无限滚动）核心 ====================
+
+    /**
+     * 建立瀑布流：以 anchor 章为中心，加载它及前后各一章拼成连续正文。
+     * 加载完成后把 streamTarget 指向恢复进度对应的全局块下标，UI 据此定位。
+     */
+    fun initStream(anchor: Int, resumeBlock: Int) {
+        val chs = _catalog.value ?: return
+        if (chs.isEmpty()) return
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            _loading.value = true
+            _loadError.value = null
+            val safe = anchor.coerceIn(0, chs.lastIndex)
+            val (start, end) = streamWindow(safe, chs.size)
+            val acc = ArrayList<StreamItem>()
+            var firstOk = -1
+            for (i in start..end) {
+                val blocks = fetchBlocks(i) ?: continue
+                val vb = visibleBlocks(blocks)
+                if (vb.isEmpty()) continue
+                if (i == safe && firstOk < 0) firstOk = acc.size
+                vb.forEachIndexed { bi, b -> acc.add(StreamItem(i, bi, b)) }
+            }
+            streamLock.withLock {
+                _stream.value = acc
+                streamRange = if (acc.isEmpty()) null else acc.first().chapterIndex..acc.last().chapterIndex
+            }
+            _loading.value = false
+            if (acc.isEmpty()) {
+                _loadError.value = "正文加载失败，请检查书源或文件"
+            } else {
+                // 定位到当前章的恢复段落；resumeBlock 是章内块下标
+                val target = if (firstOk >= 0) firstOk + resumeBlock.coerceAtLeast(0) else 0
+                _streamTarget.value = target.coerceIn(0, acc.lastIndex)
+            }
+        }
+    }
+
+    /** 计算以 anchor 为中心、最多 3 章的窗口区间 */
+    private fun streamWindow(anchor: Int, size: Int): Pair<Int, Int> {
+        val start = (anchor - 1).coerceAtLeast(0)
+        val end = (anchor + 1).coerceAtMost(size - 1)
+        return start to end
+    }
+
+    /** 向下加载下一章并追加到流末尾 */
+    fun appendNext() {
+        val chs = _catalog.value ?: return
+        val range = streamRange ?: return
+        if (range.last >= chs.lastIndex) return
+        val next = range.last + 1
+        if (streamJob?.isActive == true) return  // 正在初始化，避免竞争
+        streamJob = viewModelScope.launch {
+            val blocks = fetchBlocks(next) ?: return@launch
+            val vb = visibleBlocks(blocks)
+            if (vb.isEmpty()) return@launch
+            streamLock.withLock {
+                if (next <= (streamRange?.last ?: -1)) return@withLock
+                _stream.value = _stream.value + vb.mapIndexed { bi, b -> StreamItem(next, bi, b) }
+                streamRange = (streamRange?.first ?: next)..next
+            }
+        }
+    }
+
+    /** 向上加载上一章并 prepend 到流首部；发射新增块数供 UI 补偿滚动位置 */
+    fun prependPrev() {
+        val chs = _catalog.value ?: return
+        val range = streamRange ?: return
+        if (range.first <= 0) return
+        val prev = range.first - 1
+        if (streamJob?.isActive == true) return
+        streamJob = viewModelScope.launch {
+            val blocks = fetchBlocks(prev) ?: return@launch
+            val vb = visibleBlocks(blocks)
+            if (vb.isEmpty()) return@launch
+            val added = vb.mapIndexed { bi, b -> StreamItem(prev, bi, b) }
+            streamLock.withLock {
+                if (prev >= (streamRange?.first ?: Int.MAX_VALUE)) return@withLock
+                _stream.value = added + _stream.value
+                streamRange = prev..(streamRange?.last ?: prev)
+                _prependedCount.tryEmit(added.size)
+            }
+        }
+    }
+
+    /** 瀑布流滚动时保存进度：由全局块下标反查章号与章内块号 */
+    fun saveStreamProgress(globalIndex: Int) {
+        val b = book ?: return
+        val item = _stream.value.getOrNull(globalIndex.coerceAtLeast(0)) ?: return
+        val updated = b.copy(
+            chapterIndex = item.chapterIndex,
+            pageInChapter = item.blockInChapter,
+            lastReadAt = System.currentTimeMillis()
+        )
+        book = updated
+        onProgress?.invoke(updated)
+    }
+
+    fun markStreamTargetApplied() {
+        _streamTarget.value = APPLIED
+    }
+
+    /** 退出阅读器时无条件刷新“最近阅读”时间：点进去即使没翻页，退出也排到书架首位 */
+    fun markReadOnExit() {
+        val b = book ?: return
+        val updated = b.copy(lastReadAt = System.currentTimeMillis())
+        book = updated
+        onProgress?.invoke(updated)
     }
 
     /** 重试加载当前章节（绕过内存缓存；磁盘缓存命中会直接用） */
@@ -325,6 +541,7 @@ class ReaderViewModel(
         catalogJob?.cancel()
         contentJob?.cancel()
         prefetchJob?.cancel()
+        streamJob?.cancel()
         super.onCleared()
     }
 }

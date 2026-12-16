@@ -79,6 +79,7 @@ fun BoxScope.ReaderMenu(
     pageCount: Int,
     currentPage: Int,
     scrollMode: Boolean,
+    streamMode: Boolean,
     onDismiss: () -> Unit,
     onBack: () -> Unit,
     onShowChapters: () -> Unit,
@@ -162,6 +163,7 @@ fun BoxScope.ReaderMenu(
                     Spacer(Modifier.weight(1f))
                     Text(
                         when {
+                            streamMode -> "无限滚动"
                             scrollMode -> "上下滚动"
                             pageCount > 0 -> "第 ${currentPage + 1} / $pageCount 页"
                             else -> ""
@@ -574,16 +576,32 @@ fun ReaderSettingsSheet(
             HorizontalDivider(color = rc.text.copy(alpha = 0.08f))
             Spacer(Modifier.height(18.dp))
 
-            // 阅读模式
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("阅读模式", fontSize = 13.sp, color = rc.subText, modifier = Modifier.weight(1f))
-                ModeChip(rc, "左右翻页", !settings.scrollMode) {
-                    onSettingsChange(settings.copy(scrollMode = false))
+            // 阅读模式：三选一，互斥。无限滚动为连续正文流，覆盖普通上下滚动。
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("阅读模式", fontSize = 13.sp, color = rc.subText)
                 }
-                Spacer(Modifier.width(10.dp))
-                ModeChip(rc, "上下滚动", settings.scrollMode) {
-                    onSettingsChange(settings.copy(scrollMode = true))
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ModeChip(rc, "左右翻页", !settings.scrollMode && !settings.streamMode) {
+                        onSettingsChange(settings.copy(scrollMode = false, streamMode = false))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    ModeChip(rc, "上下滚动", settings.scrollMode && !settings.streamMode) {
+                        onSettingsChange(settings.copy(scrollMode = true, streamMode = false))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    ModeChip(rc, "无限滚动", settings.streamMode) {
+                        onSettingsChange(settings.copy(scrollMode = false, streamMode = true))
+                    }
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "无限滚动：上下无限续读，不打断章节；左右翻页：滑到章末自动续读；上下滚动：单章滚动，点按钮换章",
+                    fontSize = 10.sp,
+                    color = rc.subText.copy(alpha = 0.7f),
+                    lineHeight = 14.sp
+                )
             }
             Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = rc.text.copy(alpha = 0.08f))

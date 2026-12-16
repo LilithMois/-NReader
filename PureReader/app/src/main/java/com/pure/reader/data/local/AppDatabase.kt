@@ -17,7 +17,7 @@ import java.io.File
         ChapterEntity::class,
         MetaEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -34,7 +34,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "pure_reader.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .fallbackToDestructiveMigration()
                 .build()
 
@@ -45,6 +45,13 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE sources ADD COLUMN sourceType TEXT NOT NULL DEFAULT 'legacy'")
                 db.execSQL("ALTER TABLE sources ADD COLUMN groupName TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE sources ADD COLUMN rulesJson TEXT NOT NULL DEFAULT '{}'")
+            }
+        }
+
+        /** v2→v3：books 表增加“最近阅读时间”。默认 0＝未读，老书排序退回 addedAt，数据零丢失。 */
+        private val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN lastReadAt INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

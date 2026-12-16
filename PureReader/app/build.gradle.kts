@@ -14,8 +14,8 @@ android {
         applicationId = "com.pure.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "2.0.9"
+        versionCode = 31
+        versionName = "2.1.2"
     }
 
     signingConfigs {

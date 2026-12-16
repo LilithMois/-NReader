@@ -19,13 +19,15 @@ data class BookEntity(
     val chapterIndex: Int,
     val pageInChapter: Int,
     val chapterCount: Int,
-    val addedAt: Long
+    val addedAt: Long,
+    val lastReadAt: Long = 0L
 ) {
     fun toModel() = Book(
         id = id, title = title, author = author, sourceId = sourceId,
         detailUrl = detailUrl, isLocal = isLocal, localPath = localPath,
         chapterIndex = chapterIndex, pageInChapter = pageInChapter,
-        chapterCount = chapterCount, addedAt = addedAt
+        chapterCount = chapterCount, addedAt = addedAt,
+        lastReadAt = lastReadAt
     )
 
     companion object {
@@ -33,7 +35,8 @@ data class BookEntity(
             id = b.id, title = b.title, author = b.author, sourceId = b.sourceId,
             detailUrl = b.detailUrl, isLocal = b.isLocal, localPath = b.localPath,
             chapterIndex = b.chapterIndex, pageInChapter = b.pageInChapter,
-            chapterCount = b.chapterCount, addedAt = b.addedAt
+            chapterCount = b.chapterCount, addedAt = b.addedAt,
+            lastReadAt = b.lastReadAt
         )
     }
 }

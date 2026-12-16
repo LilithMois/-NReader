@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Settings
@@ -42,7 +43,7 @@ import java.io.File
 
 /** 书架排序方式 */
 private enum class SortMode(val label: String) {
-    RECENT("最近添加"), TITLE("书名"), PROGRESS("阅读进度")
+    LAST_READ("最近阅读"), RECENT("最近添加"), TITLE("书名"), PROGRESS("阅读进度")
 }
 
 /** 封面底色池：低饱和、有质感的莫兰迪色系 */
@@ -55,7 +56,7 @@ private val coverColors = listOf(
 private fun Color.darken(k: Float = 0.78f): Color =
     Color(red * k, green * k, blue * k, alpha)
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ShelfScreen(
     books: List<Book>,
@@ -72,7 +73,9 @@ fun ShelfScreen(
     val context = LocalContext.current
     val state by importVM.ui.collectAsState()
     var deleteTarget by remember { mutableStateOf<Book?>(null) }
-    var sortMode by remember { mutableStateOf(SortMode.RECENT) }
+    // 默认按最近阅读排序：刚读过的排最前，从没读过的按加入时间兜底
+    var sortMode by remember { mutableStateOf(SortMode.LAST_READ) }
+    var sortExpanded by remember { mutableStateOf(false) }
     var importSheet by remember { mutableStateOf(false) }
 
     // 贴链接导入产生的一次性事件：转交应用层落库
@@ -90,6 +93,10 @@ fun ShelfScreen(
     // 按排序方式派生展示列表（不改动数据源）
     val sortedBooks = remember(books, sortMode) {
         when (sortMode) {
+            SortMode.LAST_READ -> books.sortedWith(
+                compareByDescending<Book> { it.lastReadAt }
+                    .thenByDescending { it.addedAt }
+            )
             SortMode.RECENT -> books.sortedByDescending { it.addedAt }
             SortMode.TITLE -> books.sortedBy { it.title }
             SortMode.PROGRESS -> books.sortedByDescending {
@@ -127,21 +134,33 @@ fun ShelfScreen(
                         Icon(Icons.Default.Search, "搜书", tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
-                // 排序：常驻筛选 Chip，单点切换，选中带对勾
-                Row(
-                    Modifier.padding(top = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SortMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = sortMode == mode,
-                            onClick = { sortMode = mode },
-                            label = { Text(mode.label, fontSize = 13.sp) },
-                            leadingIcon = if (sortMode == mode) {
-                                { Icon(Icons.Default.Check, null, Modifier.size(15.dp)) }
-                            } else null,
-                            shape = RoundedCornerShape(50)
-                        )
+                // 排序：紧凑下拉，单行展示当前排序方式，点击展开选择。
+                // 原先 4 个筛选 Chip 在窄屏被挤成两行、占空间过多；改成一个小按钮后顶部只占一行。
+                Box {
+                    AssistChip(
+                        onClick = { sortExpanded = true },
+                        label = { Text("排序：${sortMode.label}", fontSize = 12.sp) },
+                        trailingIcon = {
+                            Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp))
+                        },
+                        shape = RoundedCornerShape(50)
+                    )
+                    DropdownMenu(
+                        expanded = sortExpanded,
+                        onDismissRequest = { sortExpanded = false }
+                    ) {
+                        SortMode.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = { Text(mode.label, fontSize = 13.sp) },
+                                leadingIcon = if (sortMode == mode) {
+                                    { Icon(Icons.Default.Check, null, Modifier.size(18.dp)) }
+                                } else null,
+                                onClick = {
+                                    sortMode = mode
+                                    sortExpanded = false
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -199,10 +218,12 @@ fun ShelfScreen(
             ) {
                 items(sortedBooks, key = { it.id }) { book ->
                     Column(
-                        Modifier.combinedClickable(
-                            onClick = { onOpenBook(book) },
-                            onLongClick = { deleteTarget = book }
-                        ).semantics(mergeDescendants = true) {
+                        // 最近阅读排序变化时让卡片平滑移动到新位置，而不是瞬间跳变
+                        Modifier.animateItem()
+                            .combinedClickable(
+                                onClick = { onOpenBook(book) },
+                                onLongClick = { deleteTarget = book }
+                            ).semantics(mergeDescendants = true) {
                             contentDescription = "打开《${book.title}》，长按可移出书架"
                         }
                     ) {
