@@ -9,6 +9,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -55,8 +58,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -538,6 +545,8 @@ fun ReaderSettingsSheet(
     ) {
         Column(
             Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 36.dp)
         ) {
@@ -641,74 +650,19 @@ fun ReaderSettingsSheet(
             HorizontalDivider(color = rc.text.copy(alpha = 0.08f))
             Spacer(Modifier.height(18.dp))
 
-            // 字号
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("字号", fontSize = 13.sp, color = rc.subText, modifier = Modifier.weight(1f))
-                StepperButton(rc, "A−") {
-                    onSettingsChange(settings.copy(fontSizeSp = (settings.fontSizeSp - 1).coerceAtLeast(13)))
-                }
-                Text(
-                    "${settings.fontSizeSp}",
-                    fontSize = 15.sp,
-                    fontFamily = FontFamily.Serif,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp)
-                )
-                StepperButton(rc, "A+") {
-                    onSettingsChange(settings.copy(fontSizeSp = (settings.fontSizeSp + 1).coerceAtMost(30)))
-                }
-            }
+            // 字号 / 行距 / 段距：可手动输入 + 加减号，精准调节
+            NumberFieldWithStepper(
+                rc, "字号", settings.fontSizeSp.toFloat(), 13f..30f, 1f, 0
+            ) { onSettingsChange(settings.copy(fontSizeSp = it.toInt())) }
             Spacer(Modifier.height(6.dp))
-
-            // 行距
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("行距", fontSize = 13.sp, color = rc.subText, modifier = Modifier.weight(1f))
-                Slider(
-                    value = settings.lineSpacing,
-                    onValueChange = { onSettingsChange(settings.copy(lineSpacing = it)) },
-                    valueRange = 1.0f..2.0f,
-                    steps = 19,
-                    colors = SliderDefaults.colors(
-                        thumbColor = rc.accent,
-                        activeTrackColor = rc.accent,
-                        inactiveTrackColor = rc.text.copy(alpha = 0.15f)
-                    ),
-                    modifier = Modifier.weight(2f)
-                )
-                Text(
-                    String.format("%.2f", settings.lineSpacing),
-                    fontSize = 13.sp,
-                    color = rc.text,
-                    modifier = Modifier.width(44.dp),
-                    textAlign = TextAlign.End
-                )
-            }
-            Spacer(Modifier.height(2.dp))
-
-            // 段距
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("段距", fontSize = 13.sp, color = rc.subText, modifier = Modifier.weight(1f))
-                Slider(
-                    value = settings.paraSpacing,
-                    onValueChange = { onSettingsChange(settings.copy(paraSpacing = it)) },
-                    valueRange = 0.1f..1.2f,
-                    steps = 21,
-                    colors = SliderDefaults.colors(
-                        thumbColor = rc.accent,
-                        activeTrackColor = rc.accent,
-                        inactiveTrackColor = rc.text.copy(alpha = 0.15f)
-                    ),
-                    modifier = Modifier.weight(2f)
-                )
-                Text(
-                    String.format("%.2f", settings.paraSpacing),
-                    fontSize = 13.sp,
-                    color = rc.text,
-                    modifier = Modifier.width(44.dp),
-                    textAlign = TextAlign.End
-                )
-            }
-            Spacer(Modifier.height(2.dp))
+            NumberFieldWithStepper(
+                rc, "行距", settings.lineSpacing, 1.0f..2.0f, 0.05f, 2
+            ) { onSettingsChange(settings.copy(lineSpacing = it)) }
+            Spacer(Modifier.height(6.dp))
+            NumberFieldWithStepper(
+                rc, "段距", settings.paraSpacing, 0.1f..1.2f, 0.05f, 2
+            ) { onSettingsChange(settings.copy(paraSpacing = it)) }
+            Spacer(Modifier.height(6.dp))
 
             // 亮度
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -762,7 +716,96 @@ fun ReaderSettingsSheet(
     }
 }
 
-/** 圆形步进小按钮（字号 A− / A+） */
+/**
+ * 数值调节行：左侧标签 + 中间可手动输入框 + 两侧加减按钮。
+ * 输入框支持直接键入精确数值（失焦或回车提交，越界自动钳制），加减按钮按 step 步进。
+ *
+ * @param decimals 显示小数位数，字号传 0，行距/段距传 2
+ */
+@Composable
+private fun NumberFieldWithStepper(
+    rc: ReaderColors,
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    step: Float,
+    decimals: Int,
+    onValueChange: (Float) -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    fun fmt(v: Float) = if (decimals == 0) "${v.toInt()}" else String.format("%.${decimals}f", v)
+    // 输入框内的临时文本，允许输入过程中的中间态（如 "1."），提交时才写回设置
+    var text by remember(value) { mutableStateOf(fmt(value)) }
+
+    fun commit() {
+        val parsed = text.toFloatOrNull()
+        val next = if (parsed == null) value else parsed.coerceIn(range)
+        val rounded = if (decimals == 0) next.toInt().toFloat()
+        else (next * pow10(decimals)).toInt() / pow10(decimals)
+        onValueChange(rounded)
+        text = fmt(rounded)
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 13.sp, color = rc.subText, modifier = Modifier.weight(1f))
+        StepperButton(rc, "−") {
+            val next = (value - step).coerceIn(range)
+            onValueChange(next)
+            text = fmt(next)
+        }
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            singleLine = true,
+            textStyle = TextStyle(
+                fontSize = 14.sp,
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Medium,
+                color = rc.text,
+                textAlign = TextAlign.Center
+            ),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (decimals == 0) KeyboardType.Number else KeyboardType.Decimal
+            ),
+            keyboardActions = KeyboardActions(onDone = {
+                commit()
+                focusManager.clearFocus()
+            }),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = rc.text,
+                unfocusedTextColor = rc.text,
+                focusedBorderColor = rc.accent,
+                unfocusedBorderColor = rc.text.copy(alpha = 0.25f),
+                cursorColor = rc.accent
+            ),
+            // OutlinedTextField 内部左右各约 16dp 留白，宽度需足够大才能完整显示“1.40”
+            modifier = Modifier
+                .width(88.dp)
+                .height(48.dp)
+                .onFocusChanged { focusState ->
+                    if (!focusState.isFocused) {
+                        // 失焦时提交并强制规整显示为当前值，避免残留“1.”这类输入中间态
+                        commit()
+                        text = fmt(value)
+                    }
+                }
+        )
+        StepperButton(rc, "+") {
+            val next = (value + step).coerceIn(range)
+            onValueChange(next)
+            text = fmt(next)
+        }
+    }
+}
+
+/** 10 的 n 次方，用于按小数位取整 */
+private fun pow10(n: Int): Float {
+    var r = 1f
+    repeat(n) { r *= 10f }
+    return r
+}
+
+/** 圆形步进小按钮（− / +） */
 @Composable
 private fun StepperButton(rc: ReaderColors, label: String, onClick: () -> Unit) {
     Box(
@@ -772,7 +815,7 @@ private fun StepperButton(rc: ReaderColors, label: String, onClick: () -> Unit) 
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, fontSize = 14.sp, color = rc.text, fontWeight = FontWeight.Medium)
+        Text(label, fontSize = 18.sp, color = rc.text, fontWeight = FontWeight.Medium)
     }
 }
 

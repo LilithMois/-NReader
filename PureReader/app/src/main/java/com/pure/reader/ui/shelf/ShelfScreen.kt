@@ -127,40 +127,40 @@ fun ShelfScreen(
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
+                    // 排序下拉：放在右上角搜索/设置的左侧，与它们同一行，不再单独占一行
+                    Box {
+                        AssistChip(
+                            onClick = { sortExpanded = true },
+                            label = { Text(sortMode.label, fontSize = 12.sp) },
+                            trailingIcon = {
+                                Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp))
+                            },
+                            shape = RoundedCornerShape(50)
+                        )
+                        DropdownMenu(
+                            expanded = sortExpanded,
+                            onDismissRequest = { sortExpanded = false }
+                        ) {
+                            SortMode.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Text(mode.label, fontSize = 13.sp) },
+                                    leadingIcon = if (sortMode == mode) {
+                                        { Icon(Icons.Default.Check, null, Modifier.size(18.dp)) }
+                                    } else null,
+                                    onClick = {
+                                        sortMode = mode
+                                        sortExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(4.dp))
                     IconButton(onClick = onGoSources) {
                         Icon(Icons.Default.Settings, "书源管理", tint = MaterialTheme.colorScheme.onSurface)
                     }
                     IconButton(onClick = onGoSearch) {
                         Icon(Icons.Default.Search, "搜书", tint = MaterialTheme.colorScheme.onSurface)
-                    }
-                }
-                // 排序：紧凑下拉，单行展示当前排序方式，点击展开选择。
-                // 原先 4 个筛选 Chip 在窄屏被挤成两行、占空间过多；改成一个小按钮后顶部只占一行。
-                Box {
-                    AssistChip(
-                        onClick = { sortExpanded = true },
-                        label = { Text("排序：${sortMode.label}", fontSize = 12.sp) },
-                        trailingIcon = {
-                            Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp))
-                        },
-                        shape = RoundedCornerShape(50)
-                    )
-                    DropdownMenu(
-                        expanded = sortExpanded,
-                        onDismissRequest = { sortExpanded = false }
-                    ) {
-                        SortMode.entries.forEach { mode ->
-                            DropdownMenuItem(
-                                text = { Text(mode.label, fontSize = 13.sp) },
-                                leadingIcon = if (sortMode == mode) {
-                                    { Icon(Icons.Default.Check, null, Modifier.size(18.dp)) }
-                                } else null,
-                                onClick = {
-                                    sortMode = mode
-                                    sortExpanded = false
-                                }
-                            )
-                        }
                     }
                 }
             }
